@@ -38,6 +38,8 @@ type PairingStatusResponse =
       paired: true
       deviceId: string
       authToken: string
+      nurseId?: string
+      patientId?: string
       language?: string
       timezone?: string
       nursePatientConfig: unknown
@@ -69,6 +71,16 @@ export default function BootScreen() {
         setOfflineHome(true)
         setBooting(false)
         return
+      }
+
+      if (result.online) {
+        const serverStatus = await getDevicePairingStatus(result.deviceId)
+        if (!mounted) return
+        if (serverStatus.success && serverStatus.paired) {
+          await persistPairedMirror(serverStatus)
+          router.replace('/conversation')
+          return
+        }
       }
 
       const details = await requestPairingCode(result.deviceId)
@@ -253,6 +265,19 @@ async function getPairingStatus(deviceId: string, pairingCode: string): Promise<
   }
 }
 
+async function getDevicePairingStatus(deviceId: string): Promise<PairingStatusResponse> {
+  try {
+    const response = await fetch(getApiUrl('/api/mirror-pairing/device-status'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId }),
+    })
+    return (await response.json()) as PairingStatusResponse
+  } catch {
+    return { success: false, reason: 'network_error' }
+  }
+}
+
 async function persistPairedMirror(status: Extract<PairingStatusResponse, { paired: true }>) {
   await AsyncStorage.multiSet([
     [DEVICE_ID_STORAGE_KEY, status.deviceId],
@@ -262,7 +287,14 @@ async function persistPairedMirror(status: Extract<PairingStatusResponse, { pair
     [MIRROR_LANGUAGE_STORAGE_KEY, status.language || 'english'],
     [MIRROR_TIMEZONE_STORAGE_KEY, status.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone],
   ])
-  await persistNursePatientIds(status.nursePatientConfig, status.deviceId)
+  if (status.nurseId && status.patientId) {
+    await AsyncStorage.multiSet([
+      [ACTIVE_NURSE_ID_STORAGE_KEY, status.nurseId],
+      [ACTIVE_PATIENT_ID_STORAGE_KEY, status.patientId],
+    ])
+  } else {
+    await persistNursePatientIds(status.nursePatientConfig, status.deviceId)
+  }
 }
 
 function BootLoadingScreen({ checks }: { checks: BootCheck[] }) {

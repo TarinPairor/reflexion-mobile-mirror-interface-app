@@ -1,3 +1,4 @@
+import AsyncStorage from '@react-native-async-storage/async-storage'
 import { Ionicons } from '@expo/vector-icons'
 import { router } from 'expo-router'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -5,6 +6,7 @@ import {
   ActivityIndicator,
   Animated,
   Easing,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -12,13 +14,75 @@ import {
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
+import { getApiUrl } from './apiUrl'
+import {
+  ACTIVE_MIRROR_ID_STORAGE_KEY,
+  ACTIVE_NURSE_ID_STORAGE_KEY,
+  ACTIVE_PATIENT_ID_STORAGE_KEY,
+  DEVICE_AUTH_TOKEN_STORAGE_KEY,
+  DEVICE_ID_STORAGE_KEY,
+  MIRROR_LANGUAGE_STORAGE_KEY,
+  MIRROR_TIMEZONE_STORAGE_KEY,
+  NURSE_PATIENT_CONFIG_STORAGE_KEY,
+} from '../src/constants/nursePatientConfig'
 import {
   type ChatMessage,
   useOpenAIRealtimeConversation,
 } from '../src/hooks/useOpenAIRealtimeConversation'
-import { getStoredMirrorProfile } from '../src/storage/mirrorStorage'
+import { getStoredMirrorProfile, persistNursePatientIds } from '../src/storage/mirrorStorage'
+
+type DevicePairingStatus =
+  | {
+      success: true
+      paired: true
+      deviceId: string
+      authToken: string
+      nurseId?: string
+      patientId?: string
+      language?: string
+      timezone?: string
+      nursePatientConfig: unknown
+    }
+  | { success: true; paired: false }
+  | { success: false; reason: string }
 
 type MirrorState = 'idle' | 'starting' | 'listening' | 'response'
+
+type SpeechRecognitionResultLike = {
+  isFinal: boolean
+  length: number
+  [index: number]: { transcript: string }
+}
+
+type SpeechRecognitionEventLike = {
+  resultIndex: number
+  results: {
+    length: number
+    [index: number]: SpeechRecognitionResultLike
+  }
+}
+
+type SpeechRecognitionLike = {
+  continuous: boolean
+  interimResults: boolean
+  lang: string
+  onend: (() => void) | null
+  onerror: ((event: { error?: string }) => void) | null
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null
+  start: () => void
+  stop: () => void
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike
+
+function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null {
+  if (Platform.OS !== 'web' || typeof window === 'undefined') return null
+  const speechWindow = window as typeof window & {
+    SpeechRecognition?: SpeechRecognitionConstructor
+    webkitSpeechRecognition?: SpeechRecognitionConstructor
+  }
+  return speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition ?? null
+}
 
 function getGreeting(date: Date) {
   const hour = date.getHours()
@@ -62,8 +126,14 @@ export default function ConversationScreen() {
   const [nurseName, setNurseName] = useState('your nurse')
   const [visibleAssistantText, setVisibleAssistantText] = useState('')
   const [endingConversation, setEndingConversation] = useState(false)
+  const [checkingPairing, setCheckingPairing] = useState(true)
+  const [wakeListening, setWakeListening] = useState(false)
+  const [wakeError, setWakeError] = useState('')
   const responseOpacity = useRef(new Animated.Value(0)).current
   const endingRef = useRef(false)
+  const wakeRecognitionRef = useRef<SpeechRecognitionLike | null>(null)
+  const wakeTriggeredRef = useRef(false)
+  const shouldRunWakeListenerRef = useRef(false)
 
   const assistantText = latestAssistantMessage(messages)
   const greeting = getGreeting(now)
@@ -84,14 +154,23 @@ export default function ConversationScreen() {
   useEffect(() => {
     let mounted = true
 
-    async function loadProfile() {
+    async function verifyAndLoadProfile() {
+      const validPairing = await verifyStoredPairing()
+      if (!mounted) return
+      if (!validPairing) {
+        await clearStoredMirrorConnection()
+        router.replace('/')
+        return
+      }
+
       const profile = await getStoredMirrorProfile()
       if (!mounted) return
       setPatientName(profile.patientName ?? 'Margaret')
       setNurseName(profile.nurseName ?? 'your nurse')
+      setCheckingPairing(false)
     }
 
-    void loadProfile()
+    void verifyAndLoadProfile()
     return () => {
       mounted = false
     }
@@ -108,8 +187,27 @@ export default function ConversationScreen() {
     }).start()
   }, [assistantText, responseOpacity])
 
+  useEffect(() => {
+    if (checkingPairing || busy || endingConversation) {
+      shouldRunWakeListenerRef.current = false
+      stopWakeListener()
+      return
+    }
+
+    shouldRunWakeListenerRef.current = true
+    wakeTriggeredRef.current = false
+    startWakeListener()
+
+    return () => {
+      shouldRunWakeListenerRef.current = false
+      stopWakeListener()
+    }
+  }, [busy, checkingPairing, endingConversation])
+
   async function handleStart() {
-    if (busy) return
+    if (busy || checkingPairing) return
+    shouldRunWakeListenerRef.current = false
+    stopWakeListener()
     await startConversation()
   }
 
@@ -129,6 +227,91 @@ export default function ConversationScreen() {
     }
   }
 
+  function startWakeListener() {
+    if (Platform.OS !== 'web' || wakeRecognitionRef.current) return
+    const SpeechRecognition = getSpeechRecognitionConstructor()
+    if (!SpeechRecognition) {
+      setWakeListening(false)
+      setWakeError('Voice start is unavailable in this browser.')
+      return
+    }
+
+    const recognition = new SpeechRecognition()
+    recognition.continuous = true
+    recognition.interimResults = true
+    recognition.lang = 'en-US'
+    recognition.onresult = (event) => {
+      let transcript = ''
+      for (let index = event.resultIndex; index < event.results.length; index += 1) {
+        const result = event.results[index]
+        for (let alt = 0; alt < result.length; alt += 1) {
+          transcript += ` ${result[alt]?.transcript ?? ''}`
+        }
+      }
+
+      if (/\bhello\b/i.test(transcript) && !wakeTriggeredRef.current) {
+        wakeTriggeredRef.current = true
+        shouldRunWakeListenerRef.current = false
+        stopWakeListener()
+        void handleStart()
+      }
+    }
+    recognition.onerror = (event) => {
+      setWakeListening(false)
+      setWakeError(event.error ? `Voice start error: ${event.error}` : 'Voice start paused.')
+    }
+    recognition.onend = () => {
+      wakeRecognitionRef.current = null
+      setWakeListening(false)
+      if (shouldRunWakeListenerRef.current && !wakeTriggeredRef.current) {
+        window.setTimeout(() => startWakeListener(), 350)
+      }
+    }
+
+    try {
+      recognition.start()
+      wakeRecognitionRef.current = recognition
+      setWakeListening(true)
+      setWakeError('')
+    } catch {
+      wakeRecognitionRef.current = null
+      setWakeListening(false)
+    }
+  }
+
+  function stopWakeListener() {
+    const recognition = wakeRecognitionRef.current
+    if (!recognition) {
+      setWakeListening(false)
+      return
+    }
+    wakeRecognitionRef.current = null
+    recognition.onend = null
+    recognition.onresult = null
+    recognition.onerror = null
+    try {
+      recognition.stop()
+    } catch {
+      /* noop */
+    }
+    setWakeListening(false)
+  }
+
+  if (checkingPairing) {
+    return (
+      <SafeAreaView style={styles.safeArea}>
+        <View style={styles.stage}>
+          <View style={styles.mirrorCard}>
+            <View style={styles.fillCenter}>
+              <ActivityIndicator color={colors.taupe} />
+              <Text style={styles.verifyingText}>Checking mirror connection...</Text>
+            </View>
+          </View>
+        </View>
+      </SafeAreaView>
+    )
+  }
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <View style={styles.stage}>
@@ -140,6 +323,8 @@ export default function ConversationScreen() {
               onStart={() => void handleStart()}
               patientName={patientName}
               time={formatTime(now)}
+              wakeError={wakeError}
+              wakeListening={wakeListening}
             />
           ) : null}
 
@@ -166,18 +351,73 @@ export default function ConversationScreen() {
   )
 }
 
+async function verifyStoredPairing() {
+  const deviceId = await AsyncStorage.getItem(DEVICE_ID_STORAGE_KEY)
+  if (!deviceId) return false
+
+  try {
+    const response = await fetch(getApiUrl('/api/mirror-pairing/device-status'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId }),
+    })
+    const status = (await response.json()) as DevicePairingStatus
+    if (!status.success || !status.paired) return false
+
+    await persistPairedMirror(status)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function persistPairedMirror(status: Extract<DevicePairingStatus, { paired: true }>) {
+  await AsyncStorage.multiSet([
+    [DEVICE_ID_STORAGE_KEY, status.deviceId],
+    [ACTIVE_MIRROR_ID_STORAGE_KEY, status.deviceId],
+    [DEVICE_AUTH_TOKEN_STORAGE_KEY, status.authToken],
+    [NURSE_PATIENT_CONFIG_STORAGE_KEY, JSON.stringify(status.nursePatientConfig)],
+    [MIRROR_LANGUAGE_STORAGE_KEY, status.language || 'english'],
+    [MIRROR_TIMEZONE_STORAGE_KEY, status.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone],
+  ])
+  if (status.nurseId && status.patientId) {
+    await AsyncStorage.multiSet([
+      [ACTIVE_NURSE_ID_STORAGE_KEY, status.nurseId],
+      [ACTIVE_PATIENT_ID_STORAGE_KEY, status.patientId],
+    ])
+  } else {
+    await persistNursePatientIds(status.nursePatientConfig, status.deviceId)
+  }
+}
+
+async function clearStoredMirrorConnection() {
+  await AsyncStorage.multiRemove([
+    ACTIVE_MIRROR_ID_STORAGE_KEY,
+    ACTIVE_NURSE_ID_STORAGE_KEY,
+    ACTIVE_PATIENT_ID_STORAGE_KEY,
+    DEVICE_AUTH_TOKEN_STORAGE_KEY,
+    NURSE_PATIENT_CONFIG_STORAGE_KEY,
+    MIRROR_LANGUAGE_STORAGE_KEY,
+    MIRROR_TIMEZONE_STORAGE_KEY,
+  ])
+}
+
 function IdleScreen({
   date,
   greeting,
   onStart,
   patientName,
   time,
+  wakeError,
+  wakeListening,
 }: {
   date: string
   greeting: string
   onStart: () => void
   patientName: string
   time: string
+  wakeError: string
+  wakeListening: boolean
 }) {
   return (
     <Pressable style={styles.fillCenter} onPress={onStart}>
@@ -190,8 +430,9 @@ function IdleScreen({
         <Text style={styles.time}>{time}</Text>
       </View>
       <View style={styles.startPrompt}>
-        <Text style={styles.promptMain}>Say “Hello Aria”</Text>
+        <Text style={styles.promptMain}>Say “Hello”</Text>
         <Text style={styles.promptSub}>to begin</Text>
+        <Text style={styles.wakeStatus}>{wakeListening ? 'Listening for Hello...' : wakeError || 'Starting microphone...'}</Text>
       </View>
       <View style={styles.infoTiles}>
         <InfoTile icon="sunny-outline" primary="24°C" secondary="Partly cloudy" />
@@ -470,6 +711,13 @@ const styles = StyleSheet.create({
     fontSize: 22,
     fontWeight: '800',
   },
+  wakeStatus: {
+    color: colors.taupe,
+    fontSize: 14,
+    fontWeight: '800',
+    marginTop: 12,
+    textAlign: 'center',
+  },
   infoTiles: {
     bottom: 34,
     flexDirection: 'row',
@@ -539,6 +787,12 @@ const styles = StyleSheet.create({
     color: colors.secondary,
     fontSize: 24,
     fontWeight: '900',
+  },
+  verifyingText: {
+    color: colors.secondary,
+    fontSize: 22,
+    fontWeight: '800',
+    textAlign: 'center',
   },
   responseScreen: {
     flex: 1,

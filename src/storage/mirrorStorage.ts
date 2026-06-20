@@ -50,22 +50,16 @@ export async function getStoredConversationOwnerIds() {
 }
 
 export async function getStoredPatientName() {
-  const [mirrorId, config] = await Promise.all([
+  const [mirrorId, patientId, config] = await Promise.all([
     AsyncStorage.getItem(ACTIVE_MIRROR_ID_STORAGE_KEY),
+    AsyncStorage.getItem(ACTIVE_PATIENT_ID_STORAGE_KEY),
     loadJson<unknown>(NURSE_PATIENT_CONFIG_STORAGE_KEY),
   ])
 
   if (!mirrorId || !config || typeof config !== 'object') return null
   const patients = (config as { patients?: Array<{ mirrorId?: unknown; name?: unknown }> })
     .patients
-  const patient = patients?.find((candidate) => {
-    const id = candidate.mirrorId
-    if (typeof id === 'string') return id === mirrorId
-    if (id && typeof id === 'object' && '$oid' in id) {
-      return (id as { $oid?: string }).$oid === mirrorId
-    }
-    return false
-  })
+  const patient = findStoredPatient(patients, mirrorId, patientId)
 
   return typeof patient?.name === 'string' && patient.name.trim()
     ? patient.name.trim()
@@ -73,8 +67,9 @@ export async function getStoredPatientName() {
 }
 
 export async function getStoredMirrorProfile() {
-  const [mirrorId, config] = await Promise.all([
+  const [mirrorId, patientId, config] = await Promise.all([
     AsyncStorage.getItem(ACTIVE_MIRROR_ID_STORAGE_KEY),
+    AsyncStorage.getItem(ACTIVE_PATIENT_ID_STORAGE_KEY),
     loadJson<unknown>(NURSE_PATIENT_CONFIG_STORAGE_KEY),
   ])
 
@@ -88,16 +83,9 @@ export async function getStoredMirrorProfile() {
     name?: unknown
     nurse?: { name?: unknown }
     caregiver?: { name?: unknown }
-    patients?: Array<{ mirrorId?: unknown; name?: unknown }>
+    patients?: Array<{ _id?: unknown; mirrorId?: unknown; name?: unknown }>
   }
-  const patient = root.patients?.find((candidate) => {
-    const id = candidate.mirrorId
-    if (typeof id === 'string') return id === mirrorId
-    if (id && typeof id === 'object' && '$oid' in id) {
-      return (id as { $oid?: string }).$oid === mirrorId
-    }
-    return false
-  })
+  const patient = findStoredPatient(root.patients, mirrorId, patientId)
 
   const nurseName =
     root.nurseName ?? root.caregiverName ?? root.nurse?.name ?? root.caregiver?.name ?? root.name
@@ -113,9 +101,10 @@ export async function getStoredMirrorProfile() {
 }
 
 export async function getStoredMirrorSessionMetadata() {
-  const [deviceId, mirrorId, config] = await Promise.all([
+  const [deviceId, mirrorId, patientId, config] = await Promise.all([
     AsyncStorage.getItem(DEVICE_ID_STORAGE_KEY),
     AsyncStorage.getItem(ACTIVE_MIRROR_ID_STORAGE_KEY),
+    AsyncStorage.getItem(ACTIVE_PATIENT_ID_STORAGE_KEY),
     loadJson<unknown>(NURSE_PATIENT_CONFIG_STORAGE_KEY),
   ])
   const activeMirrorId = mirrorId || deviceId || ''
@@ -124,16 +113,9 @@ export async function getStoredMirrorSessionMetadata() {
     return { deviceId: activeMirrorId || null, language: null }
   }
 
-  const patients = (config as { patients?: Array<{ mirrorId?: unknown; preferredLanguage?: unknown }> })
+  const patients = (config as { patients?: Array<{ _id?: unknown; mirrorId?: unknown; preferredLanguage?: unknown }> })
     .patients
-  const patient = patients?.find((candidate) => {
-    const id = candidate.mirrorId
-    if (typeof id === 'string') return id === activeMirrorId
-    if (id && typeof id === 'object' && '$oid' in id) {
-      return (id as { $oid?: string }).$oid === activeMirrorId
-    }
-    return false
-  })
+  const patient = findStoredPatient(patients, activeMirrorId, patientId)
 
   return {
     deviceId: activeMirrorId,
@@ -142,4 +124,28 @@ export async function getStoredMirrorSessionMetadata() {
         ? patient.preferredLanguage.trim()
         : null,
   }
+}
+
+function objectIdLikeToString(value: unknown) {
+  if (typeof value === 'string') return value
+  if (value && typeof value === 'object' && '$oid' in value) {
+    return (value as { $oid?: string }).$oid || ''
+  }
+  return ''
+}
+
+function findStoredPatient<T extends { _id?: unknown; mirrorId?: unknown }>(
+  patients: T[] | undefined,
+  mirrorId: string,
+  patientId: string | null,
+) {
+  if (!patients) return null
+  if (patientId) {
+    const patient = patients.find((candidate) => objectIdLikeToString(candidate._id) === patientId)
+    if (patient) return patient
+  }
+
+  return (
+    patients.find((candidate) => objectIdLikeToString(candidate.mirrorId) === mirrorId) ?? null
+  )
 }

@@ -31,6 +31,10 @@ export async function queuePendingConversation(payload: SaveConversationInput) {
   return pending.length
 }
 
+export async function clearPendingConversations() {
+  await AsyncStorage.removeItem(PENDING_CONVERSATIONS_STORAGE_KEY)
+}
+
 export async function flushPendingConversations() {
   const pending = await loadPendingConversations()
   if (pending.length === 0) return { synced: 0, remaining: 0 }

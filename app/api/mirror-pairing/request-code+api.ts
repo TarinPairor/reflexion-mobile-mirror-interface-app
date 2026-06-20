@@ -40,6 +40,15 @@ export const POST: RequestHandler = async (request) => {
   try {
     const db = client.db(DB_NAME)
     const collection = db.collection(COLLECTION_NAME)
+    const pairedSession = await collection.findOne({ deviceId, status: 'paired' })
+    if (pairedSession) {
+      return Response.json({
+        success: false,
+        reason: 'device_already_paired',
+        deviceId,
+      }, { status: 409 })
+    }
+
     const now = new Date()
     const expiresAt = new Date(now.getTime() + 15 * 60 * 1000)
     const pairingCode = await createUniquePairingCode(collection)

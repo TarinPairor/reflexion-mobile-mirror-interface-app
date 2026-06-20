@@ -14,10 +14,11 @@ import {
   DEVICE_AUTH_TOKEN_STORAGE_KEY,
   DEVICE_ID_STORAGE_KEY,
   MIRROR_LANGUAGE_STORAGE_KEY,
+  MIRROR_TIMEZONE_STORAGE_KEY,
   NURSE_PATIENT_CONFIG_STORAGE_KEY,
 } from '../src/constants/nursePatientConfig'
 import { loadJson } from '../src/storage/mirrorStorage'
-import { flushPendingConversations, loadPendingConversations } from '../src/storage/conversationQueue'
+import { clearPendingConversations, flushPendingConversations, loadPendingConversations } from '../src/storage/conversationQueue'
 
 type AdminState = {
   backendOnline: boolean
@@ -103,9 +104,12 @@ export default function SettingsScreen() {
       ACTIVE_NURSE_ID_STORAGE_KEY,
       ACTIVE_PATIENT_ID_STORAGE_KEY,
       DEVICE_AUTH_TOKEN_STORAGE_KEY,
+      DEVICE_ID_STORAGE_KEY,
       MIRROR_LANGUAGE_STORAGE_KEY,
+      MIRROR_TIMEZONE_STORAGE_KEY,
       NURSE_PATIENT_CONFIG_STORAGE_KEY,
     ])
+    await clearPendingConversations()
     router.replace('/')
   }
 

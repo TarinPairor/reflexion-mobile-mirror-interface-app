@@ -44,28 +44,84 @@ export const POST: RequestHandler = async (request) => {
       return Response.json({ success: true, paired: false })
     }
 
-    const config = await db.collection(CONFIG_COLLECTION_NAME).findOne({
-      'patients.mirrorId': new ObjectId(deviceId),
-    })
+    const patientId =
+      session.patientId && ObjectId.isValid(String(session.patientId))
+        ? new ObjectId(String(session.patientId))
+        : null
+    const config = patientId
+      ? await db.collection(CONFIG_COLLECTION_NAME).findOne({
+          'patients._id': patientId,
+        })
+      : await db.collection(CONFIG_COLLECTION_NAME).findOne({
+          'patients.mirrorId': new ObjectId(deviceId),
+        })
 
     if (!config) {
       return Response.json({ success: true, paired: false })
     }
 
     const patient = Array.isArray(config.patients)
-      ? config.patients.find((candidate: { mirrorId?: ObjectId }) =>
-          candidate.mirrorId?.toHexString?.() === deviceId,
+      ? config.patients.find((candidate: { _id?: ObjectId; mirrorId?: ObjectId }) =>
+          patientId
+            ? candidate._id?.toHexString?.() === patientId.toHexString()
+            : candidate.mirrorId?.toHexString?.() === deviceId,
         )
       : null
+
+    if (!patient) {
+      return Response.json({ success: true, paired: false })
+    }
+
+    if (patientId && config._id) {
+      await db.collection(CONFIG_COLLECTION_NAME).updateOne(
+        { _id: config._id },
+        {
+          $set: {
+            'patients.$[oldPatient].mirrorId': null,
+            'patients.$[oldPatient].mirrorVerified': false,
+            'patients.$[oldPatient].mirrorPairingStatus': 'replaced',
+            updatedAt: new Date(),
+          },
+        },
+        {
+          arrayFilters: [
+            {
+              'oldPatient._id': { $ne: patientId },
+              'oldPatient.mirrorId': new ObjectId(deviceId),
+            },
+          ],
+        },
+      )
+    }
+
+    const serializedConfig = serializeDocument({
+      ...config,
+      patients: Array.isArray(config.patients)
+        ? config.patients.map((candidate: { _id?: ObjectId; mirrorId?: ObjectId }) =>
+            patientId &&
+            candidate._id?.toHexString?.() !== patientId.toHexString() &&
+            candidate.mirrorId?.toHexString?.() === deviceId
+              ? {
+                  ...candidate,
+                  mirrorId: null,
+                  mirrorVerified: false,
+                  mirrorPairingStatus: 'replaced',
+                }
+              : candidate,
+          )
+        : config.patients,
+    })
 
     return Response.json({
       success: true,
       paired: true,
       deviceId,
       authToken: session.authToken,
+      nurseId: config._id?.toHexString?.(),
+      patientId: patientId?.toHexString?.() || patient._id?.toHexString?.(),
       language: patient?.preferredLanguage || 'english',
       timezone: patient?.timezone || session.timezone || 'Asia/Singapore',
-      nursePatientConfig: serializeDocument(config),
+      nursePatientConfig: serializedConfig,
     })
   } finally {
     await client.close()
